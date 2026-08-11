@@ -184,8 +184,6 @@ export function Router(props) {
 		// Only mark as an update if the route component changed.
 		const outgoing = prev.current && prev.current.props.children;
 		if (!outgoing || !incoming || incoming.type !== outgoing.type || incoming.props.component !== outgoing.props.component) {
-			// This hack prevents Preact from diffing when we swap `cur` to `prev`:
-			if (this.__v && this.__v.__k) this.__v.__k.reverse();
 			count.current++;
 			return true;
 		}
@@ -277,9 +275,12 @@ export function Router(props) {
 	}, [path, wasPush, c]);
 
 	// Note: cur MUST render first in order to set didSuspend & prev.
+	// The keys are what keep the outgoing route mounted: `prev` reuses the key
+	// `cur` had last render, so Preact matches it to the existing subtree rather
+	// than diffing the new route against it.
 	return routeChanged
-		? [h(RenderRef, { r: cur }), h(RenderRef, { r: prev })]
-		: h(RenderRef, { r: cur });
+		? [h(RenderRef, { r: cur, key: count.current }), h(RenderRef, { r: prev, key: count.current - 1 })]
+		: h(RenderRef, { r: cur, key: count.current });
 }
 
 const MODE_HYDRATE = 1 << 5;
