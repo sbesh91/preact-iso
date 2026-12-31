@@ -1,5 +1,5 @@
 import { h, Fragment, render, Component, hydrate, options } from 'preact';
-import { useState } from 'preact/hooks';
+import { useLayoutEffect, useState } from 'preact/hooks';
 import * as chai from 'chai';
 import * as sinon from 'sinon';
 import sinonChai from 'sinon-chai';
@@ -378,7 +378,7 @@ describe('Router', () => {
 
 		// Counts the wrappers around route components to determine what the Router is returning
 		// Count will be 2 for switching route components, and 2 more if the new route is lazily loaded
-		// A same-route navigation adds 1
+		// The first render and a same-route navigation each add 1
 		let renderRefCount = 0;
 
 		const old = options.vnode;
@@ -404,7 +404,7 @@ describe('Router', () => {
 		);
 
 		expect(scratch).to.have.property('innerHTML', '<h1>a</h1>');
-		expect(renderRefCount).to.equal(2);
+		expect(renderRefCount).to.equal(1);
 
 		renderRefCount = 0;
 		navigation.navigate('/b/a');
@@ -1064,6 +1064,156 @@ describe('Router', () => {
 		await sleep(10);
 
 		expect(loc).to.deep.include({ url: '/foo', path: '/foo', query: {} });
+	});
+
+
+	describe('interrupted navigation', () => {
+		// `A` is on screen when the visitor leaves for a route that is still loading,
+		// then navigates again before it has loaded.
+		let log, resolve;
+
+		const A = () => {
+			const [id] = useState(() => log.push('mount'));
+			useLayoutEffect(() => () => { log.push('unmount'); }, []);
+			return <input data-id={id} />;
+		};
+		const pending = name => lazy(() => new Promise(r => {
+			resolve[name] = () => r(() => <h1>{name}</h1>);
+		}));
+
+		const setup = async () => {
+			log = [];
+			resolve = {};
+			const B = pending('b');
+			const C = pending('c');
+			render(
+				<ErrorBoundary>
+					<LocationProvider>
+						<Router>
+							<A path="/" />
+							<B path="/b/:id?" />
+							<C path="/c" />
+						</Router>
+						<ShallowLocation />
+					</LocationProvider>
+				</ErrorBoundary>,
+				scratch
+			);
+			await sleep(1);
+			scratch.querySelector('input').value = 'typed';
+		};
+
+		const expectUntouched = () => {
+			expect(scratch.querySelector('input')).to.have.property('value', 'typed');
+			expect(scratch.children).to.have.length(1);
+			expect(log).to.deep.equal(['mount']);
+		};
+
+		it('should not remount a route when returning to it before the next one loads', async () => {
+			await setup();
+
+			navigation.navigate('/b');
+			await sleep(1);
+			expectUntouched();
+
+			navigation.navigate('/');
+			await sleep(1);
+			expectUntouched();
+
+			// The abandoned route must not appear once it loads.
+			resolve.b();
+			await sleep(10);
+			expectUntouched();
+		});
+
+		it('should not remount a route when going back before the next one loads', async () => {
+			await setup();
+
+			navigation.navigate('/b');
+			await sleep(1);
+			history.back();
+			await sleep(20);
+			expect(loc).to.have.property('path', '/');
+			expectUntouched();
+		});
+
+		it('should keep the visible route when navigating again before the next one loads', async () => {
+			await setup();
+
+			navigation.navigate('/b');
+			await sleep(1);
+			navigation.navigate('/c');
+			await sleep(1);
+			expectUntouched();
+
+			// `B` was abandoned, so it must not appear at `C`'s URL.
+			resolve.b();
+			await sleep(10);
+			expectUntouched();
+
+			resolve.c();
+			await sleep(10);
+			expect(scratch).to.have.property('innerHTML', '<h1>c</h1>');
+			expect(log).to.deep.equal(['mount', 'unmount']);
+		});
+
+		it('should keep the visible route when the params change before the next one loads', async () => {
+			await setup();
+
+			navigation.navigate('/b/1');
+			await sleep(1);
+			navigation.navigate('/b/2');
+			await sleep(1);
+			expectUntouched();
+
+			resolve.b();
+			await sleep(10);
+			expect(scratch).to.have.property('innerHTML', '<h1>b</h1>');
+			expect(log).to.deep.equal(['mount', 'unmount']);
+		});
+
+		it('should keep a nested route when returning to its layout before the next one loads', async () => {
+			log = [];
+			resolve = {};
+			const B = pending('b');
+			const Nested = pending('nested');
+			const Layout = () => (
+				<section>
+					<Router>
+						<A path="/one" />
+						<Nested path="/two" />
+					</Router>
+				</section>
+			);
+			history.replaceState(null, null, '/layout/one');
+			render(
+				<ErrorBoundary>
+					<LocationProvider>
+						<Router>
+							<Layout path="/layout/*" />
+							<B path="/b" />
+						</Router>
+						<ShallowLocation />
+					</LocationProvider>
+				</ErrorBoundary>,
+				scratch
+			);
+			await sleep(1);
+			scratch.querySelector('input').value = 'typed';
+
+			navigation.navigate('/b');
+			await sleep(1);
+			expectUntouched();
+
+			navigation.navigate('/layout/two');
+			await sleep(1);
+			expectUntouched();
+
+			resolve.nested();
+			await sleep(10);
+			expect(scratch).to.have.property('innerHTML', '<section><h1>nested</h1></section>');
+			expect(log).to.deep.equal(['mount', 'unmount']);
+		});
 	});
 });
 
