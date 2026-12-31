@@ -116,6 +116,10 @@ export function LocationProvider(props) {
 }
 
 const RESOLVED = Promise.resolve();
+
+// Whether two matched routes render the same component, so one can update into the other.
+const isSameRoute = (a, b) => a && b && a.type === b.type && a.props.component === b.props.component;
+
 /** @this {import('./internal.d.ts').AugmentedComponent} */
 export function Router(props) {
 	const [c, update] = useReducer(c => c + 1, 0);
@@ -130,9 +134,13 @@ export function Router(props) {
 	const prevRoute = useRef(path);
 	// Monotonic counter used to check if an un-suspending route is still the current route:
 	const count = useRef(1);
+	// Key of the slot the current route renders in:
+	const curKey = useRef(1);
+	// The last route that rendered without suspending, and the key of its slot:
+	const committed = /** @type {RefObject<{ vnode: VNode<any>, key: number }>} */ (useRef());
 	// The current route:
 	const cur = /** @type {RefObject<VNode<any>>} */ (useRef());
-	// Previous route (if current route is suspended):
+	// Last committed route (if current route is suspended):
 	const prev = /** @type {RefObject<VNode<any>>} */ (useRef());
 	// A not-yet-hydrated DOM root to remove once we commit:
 	const pendingBase = /** @type {RefObject<Element | Text>} */ (useRef());
@@ -164,18 +172,19 @@ export function Router(props) {
 
 	const isHydratingSuspense = cur.current && cur.current.__u & MODE_HYDRATE && cur.current.__u & MODE_SUSPENDED;
 	const isHydratingBool = cur.current && cur.current.__h;
-	const routeChanged = useMemo(() => {
-		prev.current = cur.current;
+	useMemo(() => {
+		const outgoing = cur.current && cur.current.props.children;
 
 		cur.current = /** @type {VNode<any>} */ (h(RouteContext.Provider, { value: matchProps }, incoming));
 
 		// Only mark as an update if the route component changed.
-		const outgoing = prev.current && prev.current.props.children;
-		if (!outgoing || !incoming || incoming.type !== outgoing.type || incoming.props.component !== outgoing.props.component) {
+		if (!isSameRoute(incoming, outgoing)) {
 			count.current++;
-			return true;
+			// Returning to the route that is still on screen reuses its slot, so it isn't remounted.
+			curKey.current = committed.current && isSameRoute(incoming, committed.current.vnode.props.children)
+				? committed.current.key
+				: count.current;
 		}
-		return false;
 	}, [url, JSON.stringify(matchProps)]);
 
 	if (isHydratingSuspense) {
@@ -185,8 +194,11 @@ export function Router(props) {
 		cur.current.__h = true;
 	}
 
+	// The route to keep on screen if the current one suspends. This is the last one that committed,
+	// which isn't the last one navigated to if that never finished loading.
+	const held = committed.current && committed.current.key !== curKey.current && committed.current;
+
 	// Reset previous children - if rendering succeeds synchronously, we shouldn't render the previous children.
-	const p = prev.current;
 	prev.current = null;
 
 	// This borrows the _childDidSuspend() solution from compat.
@@ -195,7 +207,7 @@ export function Router(props) {
 		didSuspend.current = true;
 
 		// The new route suspended, so keep the previous route around while it loads:
-		prev.current = p;
+		prev.current = held && held.vnode;
 
 		// Fire an event saying we're waiting for the route:
 		if (props.onLoadStart) props.onLoadStart(url);
@@ -230,6 +242,10 @@ export function Router(props) {
 	};
 
 	useLayoutEffect(() => {
+		if (!didSuspend.current) committed.current = { vnode: cur.current, key: curKey.current };
+	});
+
+	useLayoutEffect(() => {
 		const currentDom = this.__v && this.__v.__e;
 
 		// Ignore suspended renders (failed commits):
@@ -262,12 +278,10 @@ export function Router(props) {
 	}, [path, c]);
 
 	// Note: cur MUST render first in order to set didSuspend & prev.
-	return routeChanged
-		? [
-			h(RenderRef, { r: cur, key: count.current }),
-			h(RenderRef, { r: prev, key: count.current - 1 })
-		]
-		: h(RenderRef, { r: cur, key: count.current });
+	return [
+		h(RenderRef, { r: cur, key: curKey.current }),
+		held && h(RenderRef, { r: prev, key: held.key })
+	];
 }
 
 const MODE_HYDRATE = 1 << 5;
